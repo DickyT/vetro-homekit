@@ -23,10 +23,12 @@ const os = require('os');
 const Tv = require('./tv').Tv;
 const television = require('./television');
 
-const VERSION = '0.6.9';
+const VERSION = '0.6.10';
 const SCHEMA = 4;
 const CATEGORY_TELEVISION = 31;
 const POLL_MS = 10000;
+const REPLAY_TRIES = 10;
+const REPLAY_RETRY_MS = 3000;
 const FAST_POLL_MS = 2000;
 const HDMI_POLL_MS = parseInt(process.env.HK_HDMI_POLL_MS || '', 10) || 10000;
 // What happens when the TV is turned off (see power.js), and the choices for
@@ -565,16 +567,20 @@ module.exports = function (ctx) {
     if (!replay.length) return;
     // Names first; the input last, and only once the TV has finished waking.
     replay.sort((a, b) => (a.type === 'E7' ? 1 : 0) - (b.type === 'E7' ? 1 : 0));
+    // Right after a wake Vetro's root agent may not be connected yet, and a
+    // write that needs it fails; each one is tried again for half a minute.
     const gen = generation;
-    setTimeout(() => {
+    const attempt = (w, n) => {
       if (gen !== generation || !running || !tvModel) return;
-      for (const w of replay) {
-        const c = tvModel.accessory.characteristic(1, w.iid);
-        if (!c || c.type !== w.type) continue;
-        log('replaying a write made while the relay stood in: 1.' + w.iid + '=' + JSON.stringify(w.value).slice(0, 60));
-        tvModel.accessory.write(c, w.value, null).catch((e) => log('replay of 1.' + w.iid + ' failed: ' + (e.message || e)));
-      }
-    }, r.woke ? 6000 : 0);
+      const c = tvModel.accessory.characteristic(1, w.iid);
+      if (!c || c.type !== w.type) return;
+      if (n === 1) log('replaying a write made while the relay stood in: 1.' + w.iid + '=' + JSON.stringify(w.value).slice(0, 60));
+      tvModel.accessory.write(c, w.value, null).catch((e) => {
+        if (n < REPLAY_TRIES) { setTimeout(() => attempt(w, n + 1), REPLAY_RETRY_MS); return; }
+        log('replay of 1.' + w.iid + ' failed: ' + (e.message || e));
+      });
+    };
+    setTimeout(() => { for (const w of replay) attempt(w, 1); }, r.woke ? 6000 : 0);
   }
 
   // Called when the TV is lit again (or the mode changes).
@@ -588,6 +594,24 @@ module.exports = function (ctx) {
       if (running && !ad) ad = mdns.advertise({ name: cfg.name, type: '_hap._tcp', port, txt: txt(), log });
       log('took HomeKit back from the relay (' + why + ')');
       if (r) applyRelayResult(r);
+    });
+  }
+
+  // The relay says Home turned the TV on while the TV is up with its screen
+  // dark, where its magic packets do nothing. Ask it (sealed, so only our
+  // relay can turn the TV on this way) and press the power key. At most one
+  // check every 3 s; the relay nudges again every 5 s while Home waits.
+  let wantOnAt = 0;
+  function checkWantOn() {
+    if (Date.now() - wantOnAt < 3000 || poweringOn) return;
+    wantOnAt = Date.now();
+    relayDo(async () => {
+      if (!handedOver) return;
+      let r;
+      try { r = await relayCall('/status', {}); } catch (e) { log('relay status: ' + e.message); return; }
+      if (!r.wantOn || !handedOver) return;
+      log('Home turned the TV on while its screen is dark (the relay\'s magic packets do nothing then)');
+      powerOn();
     });
   }
 
@@ -962,6 +986,15 @@ module.exports = function (ctx) {
     }
     if (sub === 'state' && req.method === 'GET') {
       sendJson(res, 200, state());
+      return true;
+    }
+    // From the relay, while Home wants the TV on and the TV is up but dark: a
+    // nudge with no authority. The plugin asks the relay itself (sealed)
+    // whether Home really wants the TV on, then presses the power key.
+    if (sub === 'relay/check' && req.method === 'POST') {
+      if (!handedOver || !cfg || cfg.offMode !== 'relay') { sendJson(res, 409, { ok: false }); return true; }
+      checkWantOn();
+      sendJson(res, 202, { ok: true });
       return true;
     }
     // For the relay: has the TV taken HomeKit back? (No secrets.)

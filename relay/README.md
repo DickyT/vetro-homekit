@@ -15,7 +15,7 @@ The relay is the other way: the TV sleeps fully, and a small always-on machine o
 
 1. **The TV powers off.** The plugin hands the TV's HomeKit identity and its accessory description to the relay, then lets the TV sleep.
 2. **While the TV sleeps**, the relay appears in Home as that TV, showing **Off**. Your hub talks to the relay instead.
-3. **You tap On in Home.** The relay sends a Wake-on-LAN magic packet. The TV lights up.
+3. **You tap On in Home.** The relay sends Wake-on-LAN magic packets. The TV lights up. (If the TV happens to be awake with its screen dark, for its own periodic check, a magic packet does nothing; the relay then asks the plugin to press the power key.)
 4. **The TV is on.** The plugin takes everything back and the relay steps aside. Turning the TV on with the remote does the same.
 
 ## Requirements
@@ -99,7 +99,8 @@ docker logs -f vetro-homekit-relay
 | `bonjour: mDNS publishing failed` | UDP port 5353 is in use and cannot be shared. See Troubleshooting. |
 | `homekit: controller … connected` | Your hub found the relay. |
 | `Home turned the TV on: sending magic packets` | You tapped On in Home. |
-| `the TV did not come back within 60 s` | The magic packets did not wake the TV. See Troubleshooting. |
+| `the TV is up with its screen dark: asked it to press the power key` | The TV was awake but dark, where magic packets do nothing; the plugin turns it on instead. |
+| `the TV did not come back within 240 s` | Neither worked. See Troubleshooting. |
 | `no longer standing in` | The TV is on again and took HomeKit back. |
 | `refused … sealed with a different secret` | The secret on the TV's settings page differs from `RELAY_SECRET`. |
 

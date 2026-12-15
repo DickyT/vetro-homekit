@@ -10,7 +10,9 @@
 //     knows an accessory by the id in the TXT record, so controllers move
 //     over by themselves, and the TV never finds its own name taken);
 //   - answers controllers from that database, with power reported as off;
-//   - on a write of power = on, sends magic packets to the TV's MAC;
+//   - on a write of power = on, sends magic packets to the TV's MAC for up to
+//     4 minutes, and if the TV turns out to be up with its screen dark (where a
+//     magic packet does nothing), asks its plugin to press the power key;
 //   - gives everything back when the TV says it is lit again (/release),
 //     along with what happened meanwhile: writes to replay and pairing changes.
 // Nothing is kept on disk: a restart of this process forgets the TV until its
@@ -45,8 +47,14 @@ const SECRET = process.env.RELAY_SECRET || '';
 const PORT = parseInt(process.env.RELAY_PORT || '', 10) || link.DEFAULT_PORT;
 const HAP_PORT = parseInt(process.env.RELAY_HAP_PORT || '', 10) || 8126;
 const NAME = (process.env.RELAY_NAME || os.hostname().replace(/\.local$/, '') || 'relay').replace(/[^\w .'-]/g, ' ').slice(0, 40);
+// Magic packets after Home turns the TV on: a burst, then one every 10 s until
+// the give-up. A magic packet only wakes a TV that is fully asleep. A TV that
+// is up with its screen dark (a timer wake, or the minutes of standby after a
+// power-off) ignores it, so the packets keep coming until it falls asleep, and
+// meanwhile the TV's plugin is asked to press the power key itself (nudge).
 const WAKE_AT_MS = [0, 700, 2000, 5000, 10000];
-const WAKE_GIVE_UP_MS = 60000;
+const WAKE_EVERY_MS = 10000;
+const WAKE_GIVE_UP_MS = 240000;
 const CHECK_TV_MS = 5000;
 
 function log(m) { console.log(new Date().toISOString().slice(0, 19).replace('T', ' ') + ' ' + m); }
@@ -132,14 +140,34 @@ function buildAccessory(json) {
   return acc;
 }
 
+// Tells the TV's plugin to ask (sealed) whether Home wants the TV on. Carries
+// no authority of its own; it only reaches a TV that is up.
+function nudge(si) {
+  const req = http.request({ host: si.tv.ip, port: si.tv.port, method: 'POST', path: '/plugins/homekit/api/relay/check', timeout: 1500 }, (res) => {
+    res.resume();
+    if (res.statusCode === 202 && !si.nudged) { si.nudged = true; log('the TV is up with its screen dark: asked it to press the power key'); }
+  });
+  req.on('timeout', () => req.destroy());
+  req.on('error', () => {});
+  req.end();
+}
+
+function wanting(si) { return !!si.wokeAt && Date.now() - si.wokeAt < WAKE_GIVE_UP_MS; }
+
 function wake(si) {
-  if (si.wokeAt && Date.now() - si.wokeAt < WAKE_GIVE_UP_MS) return;
+  if (wanting(si)) return;
   si.wokeAt = Date.now();
+  si.woke = true;
+  si.nudged = false;
   const from = ownAddress(si.tv.ip);
   log('Home turned the TV on: sending magic packets to ' + si.tv.mac);
-  for (const ms of WAKE_AT_MS) si.timers.push(setTimeout(() => { if (standIn === si) magicPacket(si.tv.mac, from); }, ms));
+  const at = WAKE_AT_MS.slice();
+  for (let ms = WAKE_AT_MS[WAKE_AT_MS.length - 1] + WAKE_EVERY_MS; ms < WAKE_GIVE_UP_MS; ms += WAKE_EVERY_MS) at.push(ms);
+  const started = si.wokeAt;
+  for (const ms of at) si.timers.push(setTimeout(() => { if (standIn === si && si.wokeAt === started) magicPacket(si.tv.mac, from); }, ms));
+  nudge(si);
   si.timers.push(setTimeout(() => {
-    if (standIn !== si) return;
+    if (standIn !== si || si.wokeAt !== started) return;
     log('the TV did not come back within ' + (WAKE_GIVE_UP_MS / 1000) + ' s; showing off again');
     si.wokeAt = 0;
     si.acc.update(si.power, 0, null);
@@ -158,7 +186,7 @@ async function start(p, fromIp) {
   if (input) input.value = p.input.value;
   const si = {
     tv: { name: String(p.tv.name || 'TV'), mac: p.tv.mac, ip: p.tv.ip || fromIp, port: p.tv.port || 8099 },
-    acc, power, writes: new Map(), pairingsChanged: false, since: Date.now(), wokeAt: 0, timers: [],
+    acc, power, writes: new Map(), pairingsChanged: false, since: Date.now(), wokeAt: 0, woke: false, nudged: false, timers: [],
   };
   si.store = {
     deviceId: p.identity.deviceId,
@@ -193,7 +221,11 @@ async function start(p, fromIp) {
       let body = '';
       res.on('data', (c) => { body += c; });
       res.on('end', () => {
-        try { if (res.statusCode === 200 && JSON.parse(body).handedOver === false && standIn === si) stop('the TV has HomeKit again'); } catch (e) { /* not ours */ }
+        try {
+          if (res.statusCode !== 200 || standIn !== si) return;
+          if (JSON.parse(body).handedOver === false) stop('the TV has HomeKit again');
+          else if (wanting(si)) nudge(si); // the TV is up: a magic packet will not light it
+        } catch (e) { /* not ours */ }
       });
     });
     req.on('timeout', () => req.destroy());
@@ -216,7 +248,7 @@ function stop(why) {
     standingIn: true,
     pairings: si.pairingsChanged ? si.store.pairings : null,
     writes: Array.from(si.writes.values()),
-    woke: si.wokeAt > 0,
+    woke: si.woke,
   };
 }
 
@@ -255,7 +287,7 @@ const server = http.createServer(async (req, res) => {
       return json(200, { service: link.SERVICE, version: link.VERSION, name: NAME, standingIn: !!standIn, for: standIn ? standIn.tv.name : null });
     }
     if (req.method === 'GET' && req.url === '/nonce') return json(200, { nonce: newNonce() });
-    if (req.method !== 'POST' || ['/hello', '/handover', '/release'].indexOf(req.url) < 0) return json(404, { error: 'not found' });
+    if (req.method !== 'POST' || ['/hello', '/handover', '/release', '/status'].indexOf(req.url) < 0) return json(404, { error: 'not found' });
     let msg;
     try { msg = link.open(KEY, await readBody(req)); } catch (e) {
       log('refused ' + req.url + ' from ' + from + ': it was sealed with a different secret');
@@ -265,6 +297,8 @@ const server = http.createServer(async (req, res) => {
     let out;
     if (req.url === '/hello') out = { ok: true, version: link.VERSION, name: NAME };
     else if (req.url === '/handover') { await start(msg, from); out = { ok: true }; }
+    // Asked by a TV that is up with its screen dark: does Home want it on?
+    else if (req.url === '/status') out = { ok: true, standingIn: !!standIn, wantOn: !!standIn && wanting(standIn) };
     else out = Object.assign({ ok: true }, stop('the TV took HomeKit back'));
     res.writeHead(200, { 'content-type': 'application/octet-stream' });
     res.end(link.seal(KEY, out));
