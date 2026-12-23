@@ -23,10 +23,11 @@ const os = require('os');
 const Tv = require('./tv').Tv;
 const television = require('./television');
 
-const VERSION = '0.6.10';
+const VERSION = '0.6.11';
 const SCHEMA = 4;
 const CATEGORY_TELEVISION = 31;
 const POLL_MS = 10000;
+const RELAY_CHECK_MS = parseInt(process.env.HK_RELAY_CHECK_MS || '', 10) || 30000;
 const REPLAY_TRIES = 10;
 const REPLAY_RETRY_MS = 3000;
 const FAST_POLL_MS = 2000;
@@ -513,10 +514,14 @@ module.exports = function (ctx) {
     return null;
   }
 
-  // Called when the TV starts to power off.
-  function handToRelay() {
+  // Called when the TV starts to power off, and by keepHandedOver(): `retry`
+  // when an earlier handover did not happen, `again` when the relay lost one.
+  function handToRelay(why) {
     return relayDo(async () => {
-      if (!running || !tvModel || cfg.offMode !== 'relay' || handedOver || !isPaired()) return;
+      if (!running || !tvModel || cfg.offMode !== 'relay' || (handedOver && why !== 'again') || !isPaired()) return;
+      if (why && poweringOn) return;
+      if (why === 'again' && !handedOver) return; // taken back meanwhile
+      const failedBefore = relayStatus.error;
       if (!cfg.relay.secret) { log('relay: no secret set; Home will show No Response while the TV sleeps'); return; }
       try {
         const net = ownNetwork();
@@ -541,9 +546,28 @@ module.exports = function (ctx) {
         log('handed HomeKit to the relay at ' + t.ip);
       } catch (e) {
         relayFailed(e);
-        log('relay handover failed: ' + e.message + '; Home will show No Response while the TV sleeps');
+        // A retry repeats every 30 s; the same reason is logged once.
+        if (!why || failedBefore !== e.message) log('relay handover failed: ' + e.message + '; Home will show No Response while the TV sleeps');
       }
     });
+  }
+
+  // The handover at power-off can be missed: the relay was not up yet (after a
+  // power cut a NAS starts slower than the TV), or the TV started dark and
+  // never powered off. And a relay that restarts forgets the TV. So whenever
+  // the TV is up with its screen dark (at least the timer wake every 52
+  // minutes), make sure the relay stands in, and hand over if it does not.
+  async function keepHandedOver() {
+    if (!running || !cfg || cfg.offMode !== 'relay' || !cfg.relay.secret || !isPaired() || poweringOn) return;
+    const gen = generation;
+    const st = await powerState();
+    if (gen !== generation || !running || poweringOn || (st !== 'standby' && st !== 'lowpower')) return;
+    if (!handedOver) { await handToRelay('retry'); return; }
+    let r = null;
+    await relayDo(async () => { try { r = await relayCall('/status', {}); } catch (e) { /* asked again at the next check */ } });
+    if (gen !== generation || !r || r.standingIn !== false || !handedOver) return;
+    log('the relay restarted and forgot this TV; handing over again');
+    await handToRelay('again');
   }
 
   // What happened while the relay stood in: pairing changes, and writes worth
@@ -843,7 +867,7 @@ module.exports = function (ctx) {
     handedOver = false;
     releaseStaleRelay();
     checkRelay();
-    relayTimer = setInterval(recheckRelay, 30000);
+    relayTimer = setInterval(() => { recheckRelay(); keepHandedOver(); }, RELAY_CHECK_MS);
     poll();
     refreshHdmi(true);
   }
@@ -1061,6 +1085,7 @@ module.exports = function (ctx) {
       if (tvModel) tvModel.setActive(lit);
       log('TV resumed ' + (lit ? 'lit' : 'dark (' + resumed[1] + ')') + ', wake reason ' + resumed[2]);
       if (lit) takeBack('the TV is on');
+      else setTimeout(keepHandedOver, 5000); // the network needs a moment
       fastUntil = Date.now() + 15000;
       sendJson(res, 200, { ok: true });
       return true;

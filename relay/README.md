@@ -125,7 +125,7 @@ Another program holds UDP 5353 without allowing it to be shared. Most Bonjour se
 
 ## Good to know
 
-- **Nothing is stored on disk.** If the container restarts while the TV is asleep, Home shows No Response until the TV is next turned on (with the remote) and off again.
+- **Nothing is stored on disk.** If the container restarts while the TV is asleep, Home shows No Response until the TV next wakes by itself with its screen dark (about every 52 minutes) and hands over again, or until you turn it on and off with the remote. This needs plugin 0.6.11 or later.
 - **One TV per relay.**
 - **Changes made in Home while the TV is off** are passed on when it wakes: choosing an input, renaming an input, hiding an input. Momentary things such as remote keys and volume are dropped.
 - **Security.** While it stands in, the relay holds the TV's HomeKit keys in memory. They travel from the TV encrypted with a key derived from your secret (scrypt, ChaCha20-Poly1305), and a recorded handover cannot be replayed. Anyone on your LAN who knows the secret could impersonate your TV in HomeKit, so choose a long one. The image contains only the program: no keys, no addresses, nothing about any particular home.
